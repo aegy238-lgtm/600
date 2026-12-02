@@ -4,7 +4,7 @@
  */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Sliders, Trophy } from 'lucide-react';
+import { Trophy } from 'lucide-react';
 import {
   dealRoundHands,
   DEFAULT_COIN_ICON,
@@ -14,20 +14,22 @@ import {
   HandEvaluation,
   INITIAL_HISTORY,
   isSafeCoinIconUrl,
-  MAX_BET_SEATS_PER_ROUND,
   RoundHistoryItem,
   SEAT_CONFIG,
   SeatId,
 } from './engine/teenPatti';
 import { soundFX } from './utils/sound';
 import {
+  fetchLiveRound,
   getInitialApiBase,
+  LiveRoundSnapshot,
+  placeLiveBet,
   requestPlayerReset,
   requestTopUp,
   resolveCoinIconSrc,
-  resolveServerRound,
   sendPlayerHeartbeat,
   ServerStats,
+  skipLiveRound,
 } from './utils/api';
 import { PlayingCardSet } from './components/PlayingCardSet';
 import { GameHistoryModal } from './components/GameHistoryModal';
@@ -36,6 +38,10 @@ import { TopUpModal } from './components/TopUpModal';
 import { MenuModal } from './components/MenuModal';
 import { AdminDashboard } from './components/AdminDashboard';
 import { WinBannerData, WinResultCard } from './components/WinResultCard';
+import {
+  RoundTopWinnersCard,
+  RoundTopWinnersData,
+} from './components/RoundTopWinnersCard';
 import { LeaderboardModal } from './components/LeaderboardModal';
 import { HistoryClockSvg, SilverChipSvg } from './components/HdIcons';
 
@@ -110,6 +116,7 @@ function loadSavedConfig(): GameControlConfig {
     return {
       ...DEFAULT_GAME_CONFIG,
       ...parsed,
+      botsEnabled: false,
       globalWinRate: globalRate,
       forceNextWinner: forced,
       coinIconUrl: coinUrl,
@@ -151,9 +158,9 @@ export default function App() {
   const [selectedChipIndex, setSelectedChipIndex] = useState<number>(0);
 
   const [pots, setPots] = useState<Record<SeatId, number>>({
-    A: 1000,
-    B: 3000,
-    C: 1000,
+    A: 0,
+    B: 0,
+    C: 0,
   });
   const [userBets, setUserBets] = useState<Record<SeatId, number>>({
     A: 0,
@@ -166,6 +173,7 @@ export default function App() {
   const [winner, setWinner] = useState<SeatId | null>(null);
   const [lastWinAmount, setLastWinAmount] = useState<number>(0);
   const [winBanner, setWinBanner] = useState<WinBannerData | null>(null);
+  const [roundTopWinners, setRoundTopWinners] = useState<RoundTopWinnersData | null>(null);
   const [history, setHistory] = useState<RoundHistoryItem[]>(INITIAL_HISTORY);
 
   const [stats, setStats] = useState<ServerStats>({
@@ -175,13 +183,6 @@ export default function App() {
     seatWins: { A: 0, B: 0, C: 0 },
   });
 
-  const [showDashboard, setShowDashboard] = useState<boolean>(() =>
-    APP_MODE === 'game'
-      ? false
-      : typeof window !== 'undefined'
-      ? window.innerWidth >= 1024
-      : false
-  );
   const [showHistory, setShowHistory] = useState<boolean>(false);
   const [showLeaderboard, setShowLeaderboard] = useState<boolean>(false);
   const [showRules, setShowRules] = useState<boolean>(false);
@@ -203,12 +204,6 @@ export default function App() {
       window.removeEventListener('popstate', handlePop);
       window.removeEventListener('hashchange', handlePop);
     };
-  }, []);
-
-  const navigateToStandaloneAdmin = useCallback(() => {
-    if (APP_MODE === 'game') return;
-    window.history.pushState({}, '', '/admin');
-    setStandaloneAdmin(true);
   }, []);
 
   const navigateBackToGame = useCallback(() => {
@@ -250,17 +245,15 @@ export default function App() {
   const pendingOutcomeRef = useRef<{
     hands: Record<SeatId, HandEvaluation>;
     winner: SeatId;
-    fromServer?: boolean;
-    payout?: number;
-    newBalance?: number;
-    history?: RoundHistoryItem[];
-    nextRoundNumber?: number;
-    stats?: ServerStats;
-    config?: GameControlConfig;
-    seatMultiplier?: number;
   } | null>(null);
   const chipIdCounter = useRef(0);
   const toastTimeoutRef = useRef<number | null>(null);
+  const topWinnersTimeoutRef = useRef<number | null>(null);
+  const pendingWinBannerRef = useRef<WinBannerData | null>(null);
+  const flippedRoundRef = useRef<number | null>(null);
+  const revealedRoundRef = useRef<number | null>(null);
+  const lastLiveTickRef = useRef<number | null>(null);
+  const pendingBetRequestsRef = useRef<number>(0);
 
   useEffect(() => {
     userBetsRef.current = userBets;
@@ -290,17 +283,53 @@ export default function App() {
     serverConnectedRef.current = serverConnected;
   }, [serverConnected]);
 
+  const clearTopWinnersTimer = useCallback(() => {
+    if (topWinnersTimeoutRef.current !== null) {
+      window.clearTimeout(topWinnersTimeoutRef.current);
+      topWinnersTimeoutRef.current = null;
+    }
+  }, []);
+
+  const dismissTopWinnersCard = useCallback(() => {
+    clearTopWinnersTimer();
+    setRoundTopWinners(null);
+    if (pendingWinBannerRef.current && phaseRef.current === 'REVEAL') {
+      setWinBanner(pendingWinBannerRef.current);
+      pendingWinBannerRef.current = null;
+    }
+  }, [clearTopWinnersTimer]);
+
+  const showTopWinnersForTwoSeconds = useCallback(
+    (data: RoundTopWinnersData, personalWinBanner: WinBannerData | null) => {
+      clearTopWinnersTimer();
+      pendingWinBannerRef.current = personalWinBanner;
+      setWinBanner(null);
+      setRoundTopWinners(data);
+      topWinnersTimeoutRef.current = window.setTimeout(() => {
+        topWinnersTimeoutRef.current = null;
+        setRoundTopWinners(null);
+        if (pendingWinBannerRef.current && phaseRef.current === 'REVEAL') {
+          setWinBanner(pendingWinBannerRef.current);
+          pendingWinBannerRef.current = null;
+        }
+      }, 2000);
+    },
+    [clearTopWinnersTimer]
+  );
+
   const syncFromServerPayload = useCallback(
     (payload: {
       config?: GameControlConfig;
       stats?: ServerStats;
       history?: RoundHistoryItem[];
       currentRoundNumber?: number;
+      skipHistory?: boolean;
     }) => {
       if (payload.config) {
         setConfig((prev) => ({
           ...prev,
           ...payload.config,
+          botsEnabled: false,
           coinIconUrl: isSafeCoinIconUrl(payload.config?.coinIconUrl)
             ? payload.config!.coinIconUrl
             : prev.coinIconUrl,
@@ -309,7 +338,7 @@ export default function App() {
       if (payload.stats) {
         setStats(payload.stats);
       }
-      if (payload.history && payload.history.length > 0) {
+      if (!payload.skipHistory && payload.history && payload.history.length > 0) {
         const validHistory = payload.history.filter(
           (item) => item.winner === 'A' || item.winner === 'B' || item.winner === 'C'
         );
@@ -322,43 +351,221 @@ export default function App() {
     []
   );
 
-  // Heartbeat with Express Server DB (syncs config, coin icon, balance, history, online presence)
+  const applyLiveSnapshot = useCallback(
+    (snap: LiveRoundSnapshot) => {
+      setServerConnected(true);
+      const isFlipping = snap.phase === 'FLIPPING';
+
+      syncFromServerPayload({
+        config: snap.config,
+        stats: snap.stats,
+        history: snap.history,
+        skipHistory: isFlipping,
+      });
+
+      setRoundNumber(snap.roundNumber);
+
+      if (snap.phase === 'BETTING') {
+        if (phaseRef.current !== 'BETTING' || roundNumberRef.current !== snap.roundNumber) {
+          clearTopWinnersTimer();
+          pendingWinBannerRef.current = null;
+          setHands(null);
+          setOpenedRankCount(0);
+          setWinner(null);
+          setLastWinAmount(0);
+          setWinBanner(null);
+          setRoundTopWinners(null);
+          setPhase('BETTING');
+        }
+
+        const sec = snap.timeLeftSec;
+        if (
+          lastLiveTickRef.current !== null &&
+          sec < lastLiveTickRef.current &&
+          sec > 0 &&
+          sec <= 5
+        ) {
+          soundFX.playTick();
+        }
+        lastLiveTickRef.current = sec;
+        setTimeLeft(sec);
+
+        if (pendingBetRequestsRef.current === 0) {
+          setPots(snap.livePots);
+          setUserBets(snap.myBets);
+          if (typeof snap.myBalance === 'number') {
+            setBalance(snap.myBalance);
+          }
+        }
+        return;
+      }
+
+      if (snap.phase === 'FLIPPING') {
+        lastLiveTickRef.current = null;
+        setTimeLeft(0);
+        setPots(snap.livePots);
+        setUserBets(snap.myBets);
+
+        if (flippedRoundRef.current !== snap.roundNumber) {
+          flippedRoundRef.current = snap.roundNumber;
+          clearTopWinnersTimer();
+          pendingWinBannerRef.current = null;
+          setHands(snap.hands);
+          setWinner(null);
+          setOpenedRankCount(0);
+          setLastWinAmount(0);
+          setWinBanner(null);
+          setRoundTopWinners(null);
+          setPhase('FLIPPING');
+        }
+        return;
+      }
+
+      if (snap.phase === 'REVEAL' && snap.winner && snap.hands) {
+        lastLiveTickRef.current = null;
+        setTimeLeft(0);
+        setPots(snap.livePots);
+        setUserBets(snap.myBets);
+
+        if (revealedRoundRef.current !== snap.roundNumber) {
+          revealedRoundRef.current = snap.roundNumber;
+          const winningSeat = snap.winner;
+          const winningHand = snap.hands[winningSeat];
+
+          setHands(snap.hands);
+          setOpenedRankCount(3);
+          setWinner(winningSeat);
+          setPhase('REVEAL');
+
+          // Strictly guarantee Result strip newest entry matches the exact winning throne
+          const serverHist = Array.isArray(snap.history)
+            ? snap.history.filter(
+                (item) =>
+                  item.winner === 'A' || item.winner === 'B' || item.winner === 'C'
+              )
+            : [];
+          if (
+            serverHist.length > 0 &&
+            serverHist[0].round === snap.roundNumber &&
+            serverHist[0].winner === winningSeat
+          ) {
+            setHistory(serverHist);
+          } else {
+            const exactEntry: RoundHistoryItem = {
+              round: snap.roundNumber,
+              winner: winningSeat,
+              winningRank: winningHand.rankName,
+              multiplierUsed: snap.seatMultiplier ?? snap.config.multipliers[winningSeat],
+            };
+            setHistory([
+              exactEntry,
+              ...serverHist.filter((h) => h.round !== snap.roundNumber).slice(0, 49),
+            ]);
+          }
+
+          if (snap.myOutcome) {
+            setBalance(snap.myOutcome.newBalance);
+          } else if (typeof snap.myBalance === 'number') {
+            setBalance(snap.myBalance);
+          }
+
+          const myPayout = snap.myOutcome?.payout ?? 0;
+          const myTotalBet = snap.myOutcome?.totalBet ?? 0;
+          const personalWinBanner: WinBannerData | null =
+            myPayout > 0
+              ? {
+                  seat: winningSeat,
+                  handRank: winningHand.rankName,
+                  betAmount: myTotalBet,
+                  winAmount: myPayout,
+                }
+              : null;
+
+          if (myPayout > 0) {
+            setLastWinAmount(myPayout);
+            soundFX.playWin();
+          } else {
+            setLastWinAmount(0);
+            soundFX.playChipSelect();
+          }
+
+          // Display Top 3 Real Round Winners in the center for 2 seconds
+          if (snap.topWinners && snap.topWinners.length > 0) {
+            showTopWinnersForTwoSeconds(
+              {
+                seat: winningSeat,
+                handRank: winningHand.rankName,
+                winners: snap.topWinners,
+              },
+              personalWinBanner
+            );
+          } else if (personalWinBanner) {
+            setWinBanner(personalWinBanner);
+          } else {
+            setWinBanner(null);
+            setRoundTopWinners(null);
+          }
+        }
+      }
+    },
+    [clearTopWinnersTimer, showTopWinnersForTwoSeconds, syncFromServerPayload]
+  );
+
+  // Live Real-Player Polling Loop (syncs shared round clock, real player pots, and outcomes)
   useEffect(() => {
     let active = true;
-    const runHeartbeat = async () => {
+
+    if (standaloneAdmin) {
+      const runAdminHeartbeat = async () => {
+        try {
+          const res = await sendPlayerHeartbeat(
+            apiBase,
+            playerId,
+            configRef.current.playerName
+          );
+          if (!active) return;
+          setServerConnected(true);
+          syncFromServerPayload({
+            config: res.config,
+            stats: res.stats,
+            history: res.history,
+            currentRoundNumber: res.currentRoundNumber,
+          });
+        } catch {
+          if (!active) return;
+          setServerConnected(false);
+        }
+      };
+      void runAdminHeartbeat();
+      const adminTimer = window.setInterval(runAdminHeartbeat, 10_000);
+      return () => {
+        active = false;
+        window.clearInterval(adminTimer);
+      };
+    }
+
+    const pollLive = async () => {
       try {
-        const res = await sendPlayerHeartbeat(
+        const snap = await fetchLiveRound(
           apiBase,
           playerId,
           configRef.current.playerName
         );
         if (!active) return;
-        setServerConnected(true);
-        syncFromServerPayload({
-          config: res.config,
-          stats: res.stats,
-          history: res.history,
-          currentRoundNumber: res.currentRoundNumber,
-        });
-        // Update player balance from server DB when no un-settled bets are on the table
-        const bets = userBetsRef.current;
-        const hasPendingBets = bets.A + bets.B + bets.C > 0;
-        if (!hasPendingBets && phaseRef.current !== 'FLIPPING') {
-          setBalance(res.player.balance);
-        }
+        applyLiveSnapshot(snap);
       } catch {
         if (!active) return;
         setServerConnected(false);
       }
     };
 
-    runHeartbeat();
-    const interval = window.setInterval(runHeartbeat, 10_000);
+    void pollLive();
+    const interval = window.setInterval(pollLive, 750);
     return () => {
       active = false;
       window.clearInterval(interval);
     };
-  }, [apiBase, playerId, syncFromServerPayload]);
+  }, [apiBase, playerId, standaloneAdmin, applyLiveSnapshot, syncFromServerPayload]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -370,65 +577,31 @@ export default function App() {
     }, 1800);
   }, []);
 
-  // Begin a fresh betting round
-  const startNewBettingRound = useCallback((nextRoundNum: number, duration: number) => {
-    pendingOutcomeRef.current = null;
-    setRoundNumber(nextRoundNum);
-    setHands(null);
-    setOpenedRankCount(0);
-    setWinner(null);
-    setLastWinAmount(0);
-    setWinBanner(null);
-    setUserBets({ A: 0, B: 0, C: 0 });
-    const botsOn = configRef.current.botsEnabled;
-    setPots(
-      botsOn
-        ? {
-            A: (Math.floor(Math.random() * 2) + 1) * 1000,
-            B: (Math.floor(Math.random() * 3) + 1) * 1000,
-            C: (Math.floor(Math.random() * 2) + 1) * 1000,
-          }
-        : { A: 0, B: 0, C: 0 }
-    );
-    setTimeLeft(duration);
-    setPhase('BETTING');
-  }, []);
+  // Offline-only fresh betting round (no bots — starts strictly at 0)
+  const startOfflineBettingRound = useCallback(
+    (nextRoundNum: number, duration: number) => {
+      clearTopWinnersTimer();
+      pendingWinBannerRef.current = null;
+      pendingOutcomeRef.current = null;
+      setRoundNumber(nextRoundNum);
+      setHands(null);
+      setOpenedRankCount(0);
+      setWinner(null);
+      setLastWinAmount(0);
+      setWinBanner(null);
+      setRoundTopWinners(null);
+      setUserBets({ A: 0, B: 0, C: 0 });
+      setPots({ A: 0, B: 0, C: 0 });
+      setTimeLeft(duration);
+      setPhase('BETTING');
+    },
+    [clearTopWinnersTimer]
+  );
 
-  // Step 1: Deal cards via Server DB (with seamless local fallback if offline) and start FLIPPING
-  const triggerFlipSequence = useCallback(async () => {
+  // Offline-only deal cards when server is unavailable
+  const triggerOfflineFlip = useCallback(() => {
     const cfg = configRef.current;
     const currentBets = { ...userBetsRef.current };
-
-    if (serverConnectedRef.current) {
-      try {
-        const res = await resolveServerRound(apiBaseRef.current, {
-          playerId,
-          playerName: cfg.playerName,
-          bets: currentBets,
-        });
-        pendingOutcomeRef.current = {
-          hands: res.hands,
-          winner: res.winner,
-          fromServer: true,
-          payout: res.payout,
-          newBalance: res.newBalance,
-          history: res.history,
-          nextRoundNumber: res.nextRoundNumber,
-          stats: res.stats,
-          config: res.config,
-          seatMultiplier: res.seatMultiplier,
-        };
-        setHands(res.hands);
-        setWinner(null);
-        setOpenedRankCount(0);
-        setLastWinAmount(0);
-        setWinBanner(null);
-        setPhase('FLIPPING');
-        return;
-      } catch {
-        // Fallback cleanly to local resolution if server temporarily unavailable
-      }
-    }
 
     const result = dealRoundHands({
       outcomeMode: cfg.outcomeMode,
@@ -440,119 +613,126 @@ export default function App() {
       recentWinners: historyRef.current.slice(0, 5).map((h) => h.winner),
     });
 
+    // Guarantee winner strictly matches highest-scoring hand
+    let verifiedWinner: SeatId = result.winner;
+    for (const seat of SEATS) {
+      if (result.hands[seat].score > result.hands[verifiedWinner].score) {
+        verifiedWinner = seat;
+      }
+    }
+
     if (cfg.forceNextWinner && !cfg.lockForcedWinner) {
       setConfig((prev) => ({ ...prev, forceNextWinner: null }));
     }
 
     pendingOutcomeRef.current = {
       hands: result.hands,
-      winner: result.winner,
-      fromServer: false,
+      winner: verifiedWinner,
     };
     setHands(result.hands);
     setWinner(null);
     setOpenedRankCount(0);
     setLastWinAmount(0);
     setWinBanner(null);
+    setRoundTopWinners(null);
     setPhase('FLIPPING');
-  }, [playerId]);
+  }, []);
 
-  // Step 2: After ALL 9 cards open, highlight winner & apply server/local settlement
-  const finalizeWinnerReveal = useCallback(() => {
+  // Offline-only finalize reveal after all 9 cards open
+  const finalizeOfflineReveal = useCallback(() => {
     const result = pendingOutcomeRef.current;
     if (!result) return;
 
     const cfg = configRef.current;
     const currentBets = userBetsRef.current;
+    const winningSeat = result.winner;
+    const winningHand = result.hands[winningSeat];
 
-    setWinner(result.winner);
+    setWinner(winningSeat);
     setPhase('REVEAL');
 
     const finishedRound = roundNumberRef.current;
     const roundTotalBet = currentBets.A + currentBets.B + currentBets.C;
-    const seatMultiplier = result.seatMultiplier ?? cfg.multipliers[result.winner];
-    const betOnWinner = currentBets[result.winner];
-    const payout =
-      result.fromServer && typeof result.payout === 'number'
-        ? result.payout
-        : betOnWinner > 0
-        ? Math.round(betOnWinner * seatMultiplier)
-        : 0;
+    const seatMultiplier = cfg.multipliers[winningSeat];
+    const betOnWinner = currentBets[winningSeat];
+    const payout = betOnWinner > 0 ? Math.round(betOnWinner * seatMultiplier) : 0;
 
-    if (result.fromServer) {
-      if (result.history) setHistory(result.history);
-      if (result.stats) setStats(result.stats);
-      if (result.config) {
-        setConfig((prev) => ({
-          ...prev,
-          ...result.config,
-        }));
-      }
-      if (typeof result.newBalance === 'number') {
-        setBalance(result.newBalance);
-      }
-    } else {
-      setHistory((prev) => [
-        {
-          round: finishedRound,
-          winner: result.winner,
-          winningRank: result.hands[result.winner].rankName,
-          userBetTotal: roundTotalBet,
-          userPayout: payout,
-          multiplierUsed: seatMultiplier,
-        },
-        ...prev.slice(0, 49),
-      ]);
+    setHistory((prev) => [
+      {
+        round: finishedRound,
+        winner: winningSeat,
+        winningRank: winningHand.rankName,
+        userBetTotal: roundTotalBet,
+        userPayout: payout,
+        multiplierUsed: seatMultiplier,
+      },
+      ...prev.filter((h) => h.round !== finishedRound).slice(0, 49),
+    ]);
 
-      setStats((prev) => ({
-        roundsPlayed: prev.roundsPlayed + 1,
-        totalWagered: prev.totalWagered + roundTotalBet,
-        totalPayouts: prev.totalPayouts + payout,
-        seatWins: {
-          ...prev.seatWins,
-          [result.winner]: prev.seatWins[result.winner] + 1,
-        },
-      }));
-
-      if (payout > 0) {
-        setBalance((b) => b + payout);
-      }
-    }
+    setStats((prev) => ({
+      roundsPlayed: prev.roundsPlayed + 1,
+      totalWagered: prev.totalWagered + roundTotalBet,
+      totalPayouts: prev.totalPayouts + payout,
+      seatWins: {
+        ...prev.seatWins,
+        [winningSeat]: prev.seatWins[winningSeat] + 1,
+      },
+    }));
 
     if (payout > 0) {
+      setBalance((b) => b + payout);
       setLastWinAmount(payout);
-      setWinBanner({
-        seat: result.winner,
-        handRank: result.hands[result.winner].rankName,
+      soundFX.playWin();
+      const personalBanner: WinBannerData = {
+        seat: winningSeat,
+        handRank: winningHand.rankName,
         betAmount: roundTotalBet,
         winAmount: payout,
-      });
-      soundFX.playWin();
+      };
+      showTopWinnersForTwoSeconds(
+        {
+          seat: winningSeat,
+          handRank: winningHand.rankName,
+          winners: [
+            {
+              rank: 1,
+              playerId,
+              playerName: cfg.playerName,
+              betAmount: roundTotalBet,
+              winAmount: payout,
+            },
+          ],
+        },
+        personalBanner
+      );
     } else {
       setLastWinAmount(0);
       setWinBanner(null);
+      setRoundTopWinners(null);
       soundFX.playChipSelect();
     }
-  }, []);
+  }, [playerId, showTopWinnersForTwoSeconds]);
 
-  // Phase 1: Initial Connecting splash
+  // Offline fallback: Connecting splash if server is unreachable
   useEffect(() => {
-    if (standaloneAdmin || phase !== 'CONNECTING') return;
+    if (standaloneAdmin || serverConnected || phase !== 'CONNECTING') return;
     const t = window.setTimeout(() => {
-      startNewBettingRound(roundNumberRef.current, configRef.current.roundDuration);
-    }, 1050);
+      if (!serverConnectedRef.current) {
+        startOfflineBettingRound(roundNumberRef.current, configRef.current.roundDuration);
+      }
+    }, 1500);
     return () => window.clearTimeout(t);
-  }, [phase, standaloneAdmin, startNewBettingRound]);
+  }, [phase, standaloneAdmin, serverConnected, startOfflineBettingRound]);
 
-  // Phase 2: Betting countdown + simulated live table players
+  // Offline fallback: Local betting countdown (strictly no bots)
   useEffect(() => {
-    if (standaloneAdmin || phase !== 'BETTING') return;
+    if (standaloneAdmin || serverConnected || phase !== 'BETTING') return;
 
     const countdownInterval = window.setInterval(() => {
       setTimeLeft((prev) => {
         if (prev <= 1) {
           window.clearInterval(countdownInterval);
-          void triggerFlipSequence();
+          triggerOfflineFlip();
           return 0;
         }
         if (prev <= 6) {
@@ -562,40 +742,12 @@ export default function App() {
       });
     }, 1000);
 
-    let potSimInterval: number | null = null;
-    if (config.botsEnabled) {
-      const intervalMs =
-        config.botActivity === 'high'
-          ? 700
-          : config.botActivity === 'low'
-          ? 2400
-          : 1350;
-      const betPool =
-        config.botActivity === 'high'
-          ? [2000, 5000, 10000, 20000]
-          : config.botActivity === 'low'
-          ? [1000, 1000, 2000]
-          : [1000, 1000, 2000, 3000, 5000];
-
-      potSimInterval = window.setInterval(() => {
-        const seat = SEATS[Math.floor(Math.random() * SEATS.length)];
-        const delta = betPool[Math.floor(Math.random() * betPool.length)];
-        setPots((prev) => ({
-          ...prev,
-          [seat]: prev[seat] + delta,
-        }));
-      }, intervalMs);
-    }
-
     return () => {
       window.clearInterval(countdownInterval);
-      if (potSimInterval !== null) {
-        window.clearInterval(potSimInterval);
-      }
     };
-  }, [phase, standaloneAdmin, config.botsEnabled, config.botActivity, triggerFlipSequence]);
+  }, [phase, standaloneAdmin, serverConnected, triggerOfflineFlip]);
 
-  // Phase 2.5: Sequential Card Opening (Seat A -> B -> C)
+  // Sequential Card Opening (Seat A -> B -> C) during FLIPPING
   useEffect(() => {
     if (standaloneAdmin || phase !== 'FLIPPING') return;
 
@@ -618,27 +770,37 @@ export default function App() {
     );
     timers.push(window.setTimeout(() => setOpenedRankCount(3), 1080));
 
-    timers.push(
-      window.setTimeout(() => {
-        finalizeWinnerReveal();
-      }, 1850)
-    );
+    if (!serverConnected) {
+      timers.push(
+        window.setTimeout(() => {
+          finalizeOfflineReveal();
+        }, 1850)
+      );
+    }
 
     return () => {
       timers.forEach((id) => window.clearTimeout(id));
     };
-  }, [phase, standaloneAdmin, finalizeWinnerReveal]);
+  }, [phase, standaloneAdmin, serverConnected, finalizeOfflineReveal]);
 
-  // Phase 3: Reveal duration -> auto start next round
+  // Offline fallback: Auto start next round after REVEAL
   useEffect(() => {
-    if (standaloneAdmin || phase !== 'REVEAL') return;
+    if (standaloneAdmin || serverConnected || phase !== 'REVEAL') return;
     const t = window.setTimeout(() => {
-      const nextNum =
-        pendingOutcomeRef.current?.nextRoundNumber ?? roundNumberRef.current + 1;
-      startNewBettingRound(nextNum, configRef.current.roundDuration);
-    }, config.revealDuration * 1000);
+      startOfflineBettingRound(roundNumberRef.current + 1, configRef.current.roundDuration);
+    }, Math.max(3.5, config.revealDuration) * 1000);
     return () => window.clearTimeout(t);
-  }, [phase, standaloneAdmin, config.revealDuration, startNewBettingRound]);
+  }, [phase, standaloneAdmin, serverConnected, config.revealDuration, startOfflineBettingRound]);
+
+  // Cleanup timers on unmount
+  useEffect(() => {
+    return () => {
+      clearTopWinnersTimer();
+      if (toastTimeoutRef.current !== null) {
+        window.clearTimeout(toastTimeoutRef.current);
+      }
+    };
+  }, [clearTopWinnersTimer]);
 
   // Spawn animated HD silver chip flying from bottom selector into target seat
   const spawnFlyingChip = useCallback((seat: SeatId, chipIdx: number, chipVal: number) => {
@@ -672,19 +834,12 @@ export default function App() {
     }, 450);
   }, []);
 
-  // Place bet on Seat A, B, or C (maximum 2 distinct seats per round)
+  // Place real player bet on Seat A, B, or C
   const handlePlaceBet = useCallback(
     (seat: SeatId) => {
       if (phase === 'CONNECTING') return;
       if (phase === 'FLIPPING' || phase === 'REVEAL') {
         showToast('Wait for next round...');
-        return;
-      }
-
-      const currentBets = userBetsRef.current;
-      const activeSeatsCount = SEATS.filter((s) => currentBets[s] > 0).length;
-      if (currentBets[seat] === 0 && activeSeatsCount >= MAX_BET_SEATS_PER_ROUND) {
-        showToast('You can only bet on 2 seats per round');
         return;
       }
 
@@ -705,8 +860,48 @@ export default function App() {
         [seat]: prev[seat] + selectedChipValue,
       }));
       spawnFlyingChip(seat, selectedChipIndex, selectedChipValue);
+
+      if (serverConnectedRef.current) {
+        pendingBetRequestsRef.current += 1;
+        void placeLiveBet(apiBaseRef.current, {
+          playerId,
+          playerName: configRef.current.playerName,
+          seat,
+          amount: selectedChipValue,
+        })
+          .then((res) => {
+            setBalance(res.player.balance);
+            setPots(res.livePots);
+            setUserBets(res.myBets);
+          })
+          .catch((err) => {
+            showToast(err instanceof Error ? err.message : 'Bet could not be placed');
+            void fetchLiveRound(
+              apiBaseRef.current,
+              playerId,
+              configRef.current.playerName
+            )
+              .then((snap) => applyLiveSnapshot(snap))
+              .catch(() => {});
+          })
+          .finally(() => {
+            pendingBetRequestsRef.current = Math.max(
+              0,
+              pendingBetRequestsRef.current - 1
+            );
+          });
+      }
     },
-    [phase, balance, selectedChipValue, selectedChipIndex, showToast, spawnFlyingChip]
+    [
+      phase,
+      balance,
+      selectedChipValue,
+      selectedChipIndex,
+      playerId,
+      showToast,
+      spawnFlyingChip,
+      applyLiveSnapshot,
+    ]
   );
 
   const handleSelectChip = (idx: number) => {
@@ -715,9 +910,22 @@ export default function App() {
   };
 
   const handleRevealNow = () => {
-    if (phase === 'BETTING') {
-      soundFX.playChipSelect();
-      void triggerFlipSequence();
+    if (!standaloneAdmin && phase !== 'BETTING') return;
+    soundFX.playChipSelect();
+    if (serverConnectedRef.current) {
+      void skipLiveRound(apiBaseRef.current)
+        .then(() =>
+          standaloneAdmin
+            ? null
+            : fetchLiveRound(
+                apiBaseRef.current,
+                playerId,
+                configRef.current.playerName
+              ).then((snap) => applyLiveSnapshot(snap))
+        )
+        .catch(() => {});
+    } else {
+      triggerOfflineFlip();
     }
   };
 
@@ -847,27 +1055,12 @@ export default function App() {
 
   return (
     <main
-      className="min-h-dvh w-full flex flex-col lg:flex-row items-center justify-center gap-0 lg:gap-6 p-0 sm:p-3 overflow-hidden relative"
+      className="min-h-dvh w-full flex items-center justify-center p-0 sm:p-3 overflow-hidden relative"
       style={{
         background:
           'radial-gradient(ellipse at center, #3b2814 0%, #1c1209 70%, #0e0904 100%)',
       }}
     >
-      {/* Floating Admin Dashboard Toggle Button (desktop only; mobile uses header icon & menu) */}
-      {APP_MODE !== 'game' && !showDashboard && (
-        <button
-          type="button"
-          onClick={() => {
-            soundFX.playChipSelect();
-            setShowDashboard(true);
-          }}
-          className="hidden lg:inline-flex fixed top-3 right-3 z-50 items-center gap-2 px-3.5 py-2 rounded-lg bg-[#0f172a]/95 hover:bg-[#1e293b] text-amber-300 border border-amber-500/40 shadow-xl text-[12.5px] font-bold cursor-pointer transition-all active:scale-95 whitespace-nowrap"
-        >
-          <Sliders className="w-4 h-4" />
-          Admin Dashboard
-        </button>
-      )}
-
       {/* ================= TEEN PATTI ROYAL GAME BOARD ================= */}
       <div
         ref={boardRef}
@@ -881,27 +1074,13 @@ export default function App() {
         <div className="relative w-full h-full flex flex-col justify-between pt-[3.6%] pb-[3.6%] px-[5.4%] sm:pt-[3.3%] sm:pb-[3.3%] sm:px-[5.2%]">
           {/* ================= TOP HEADER BAR ================= */}
           <header className="relative flex items-center justify-between px-2 pt-1.5 pb-1 z-20 shrink-0 gap-1.5">
-            {/* Left Round Pill + Mobile Dashboard Quick Button */}
+            {/* Left Round Pill */}
             <div className="flex items-center gap-1.5 min-w-0">
               <div className="px-2.5 sm:px-3 py-[2px] rounded-full border border-[#8e6731] bg-[#eed498]/55 shadow-[inset_0_1px_1px_rgba(255,255,255,0.4)]">
                 <span className="text-[12px] sm:text-[15px] font-semibold text-[#1e1408] tracking-tight tabular-nums whitespace-nowrap">
                   round: {roundNumber}
                 </span>
               </div>
-              {APP_MODE !== 'game' && !showDashboard && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    soundFX.playChipSelect();
-                    setShowDashboard(true);
-                  }}
-                  aria-label="Open Admin Dashboard"
-                  title="Admin Dashboard"
-                  className="lg:hidden w-7 h-7 rounded-full border border-[#8e6731] bg-[#5a3b11]/90 text-[#ffe699] flex items-center justify-center shadow-sm active:scale-95 cursor-pointer shrink-0"
-                >
-                  <Sliders className="w-3.5 h-3.5" />
-                </button>
-              )}
             </div>
 
             {/* Center Title Pill */}
@@ -1019,11 +1198,6 @@ export default function App() {
               const isRevealed = phase === 'REVEAL';
               const isWinSeat = isRevealed && winner === seat;
               const isDimmed = isRevealed && winner !== seat;
-              const activeBetCount = SEATS.filter((s) => userBets[s] > 0).length;
-              const isSeatLockedByLimit =
-                phase === 'BETTING' &&
-                activeBetCount >= MAX_BET_SEATS_PER_ROUND &&
-                userBets[seat] === 0;
 
               return (
                 <button
@@ -1032,12 +1206,10 @@ export default function App() {
                   onClick={() => handlePlaceBet(seat)}
                   aria-label={`Bet on Throne ${seat}`}
                   className={`relative w-full h-full min-h-0 max-h-[170px] sm:max-h-[140px] flex items-center justify-center p-0.5 cursor-pointer transition-all duration-200 focus-visible:outline-2 focus-visible:outline-[#7c4d12] rounded-lg ${
-                    phase === 'BETTING' && !isSeatLockedByLimit
+                    phase === 'BETTING'
                       ? 'hover:-translate-y-1 active:scale-95'
                       : ''
-                  } ${isWinSeat ? 'scale-105 z-20' : ''} ${
-                    isSeatLockedByLimit ? 'opacity-55 grayscale-[35%]' : ''
-                  }`}
+                  } ${isWinSeat ? 'scale-105 z-20' : ''}`}
                 >
                   <img
                     src={SEAT_CONFIG[seat].throneImg}
@@ -1057,7 +1229,7 @@ export default function App() {
             })}
           </section>
 
-          {/* ================= 3 BETTING BOXES (A, B, C — MAX 2 BETS PER ROUND) ================= */}
+          {/* ================= 3 BETTING BOXES (A, B, C) ================= */}
           <section
             aria-label="Betting Boxes"
             className="relative grid grid-cols-3 gap-2 sm:gap-2.5 px-2.5 pb-1.5 z-20 shrink-0"
@@ -1067,11 +1239,6 @@ export default function App() {
               const isWinSeat = isRevealed && winner === seat;
               const isDimmed = isRevealed && winner !== seat;
               const mult = config.multipliers[seat];
-              const activeBetCount = SEATS.filter((s) => userBets[s] > 0).length;
-              const isSeatLockedByLimit =
-                phase === 'BETTING' &&
-                activeBetCount >= MAX_BET_SEATS_PER_ROUND &&
-                userBets[seat] === 0;
 
               return (
                 <button
@@ -1087,10 +1254,10 @@ export default function App() {
                       ? 'border-[#fff1a8] winner-seat-glow z-20'
                       : 'border-[#c59a4d] shadow-[0_2px_4px_rgba(82,50,12,0.18)]'
                   } ${
-                    phase === 'BETTING' && !isSeatLockedByLimit
+                    phase === 'BETTING'
                       ? 'hover:brightness-[1.03] active:scale-[0.98]'
                       : ''
-                  } ${isSeatLockedByLimit ? 'opacity-65' : ''}`}
+                  }`}
                 >
                   {/* Floating Win Payout Badge */}
                   {isWinSeat && lastWinAmount > 0 && (
@@ -1106,8 +1273,6 @@ export default function App() {
                     className={`py-2 sm:py-2.5 flex items-center justify-center gap-1.5 transition-colors ${
                       isWinSeat
                         ? 'bg-gradient-to-b from-[#f0c56c] to-[#e4b354]'
-                        : isSeatLockedByLimit
-                        ? 'bg-[#b38f52]'
                         : 'bg-[#d5a858]'
                     }`}
                   >
@@ -1131,7 +1296,7 @@ export default function App() {
                   {/* Bottom Your Bet Band */}
                   <div className="py-1.5 sm:py-2 bg-[#f8e4bc]">
                     <span className="text-[12.5px] sm:text-[14.5px] font-bold text-[#9c259b] tabular-nums whitespace-nowrap">
-                      {isSeatLockedByLimit ? 'Max 2' : `You: ${formatCoins(userBets[seat])}`}
+                      You: {formatCoins(userBets[seat])}
                     </span>
                   </div>
 
@@ -1147,6 +1312,7 @@ export default function App() {
           {/* ================= RESULT STRIP ================= */}
           <button
             type="button"
+            dir="ltr"
             onClick={() => {
               soundFX.playChipSelect();
               setShowHistory(true);
@@ -1159,27 +1325,40 @@ export default function App() {
             </span>
 
             <div className="flex-1 flex items-center justify-between gap-[2px] sm:gap-1 min-w-0">
-              {visibleResults.map((item, idx) => (
-                <div
-                  key={`${item.round}-${idx}`}
-                  className="relative flex flex-col items-center justify-center shrink-0"
-                >
-                  {idx === 0 && (
-                    <span className="absolute -top-[7px] left-1/2 -translate-x-1/2 text-[7px] sm:text-[8.5px] font-black text-[#a62d21] leading-none tracking-tighter z-10">
-                      NEW
-                    </span>
-                  )}
-                  <div className="w-[19px] h-[19px] min-[390px]:w-[22px] min-[390px]:h-[22px] sm:w-[25px] sm:h-[25px] rounded-full bg-white shadow-[0_1px_2px_rgba(88,52,12,0.2)] flex items-center justify-center p-[2px] sm:p-[2.5px]">
-                    <img
-                      src={SEAT_CONFIG[item.winner].throneImg}
-                      alt={`Winner ${item.winner}`}
-                      referrerPolicy="no-referrer"
-                      draggable={false}
-                      className="w-full h-full object-contain"
-                    />
+              {visibleResults.map((item, idx) => {
+                const seatInfo = SEAT_CONFIG[item.winner];
+                return (
+                  <div
+                    key={`${item.round}-${idx}`}
+                    title={`Round ${item.round}: Seat ${item.winner}`}
+                    className="relative flex flex-col items-center justify-center shrink-0"
+                  >
+                    {idx === 0 && (
+                      <span className="absolute -top-[7px] left-1/2 -translate-x-1/2 text-[7px] sm:text-[8.5px] font-black text-[#a62d21] leading-none tracking-tighter z-10">
+                        NEW
+                      </span>
+                    )}
+                    <div
+                      className="relative w-[21px] h-[21px] min-[390px]:w-[24px] min-[390px]:h-[24px] sm:w-[27px] sm:h-[27px] rounded-full bg-white shadow-[0_1px_2px_rgba(88,52,12,0.24)] flex items-center justify-center p-[2px] sm:p-[2.5px] border"
+                      style={{ borderColor: seatInfo.accentColor }}
+                    >
+                      <img
+                        src={seatInfo.throneImg}
+                        alt={`Winner Seat ${item.winner}`}
+                        referrerPolicy="no-referrer"
+                        draggable={false}
+                        className="w-full h-full object-contain"
+                      />
+                      <span
+                        className="absolute -bottom-[3px] -right-[3px] w-[11px] h-[11px] sm:w-[12px] sm:h-[12px] rounded-full text-[7.5px] sm:text-[8.5px] font-black text-white flex items-center justify-center leading-none shadow-xs"
+                        style={{ backgroundColor: seatInfo.accentColor }}
+                      >
+                        {item.winner}
+                      </span>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </button>
 
@@ -1323,8 +1502,18 @@ export default function App() {
           </div>
         )}
 
+        {/* ================= TOP 3 ROUND WINNERS (2 SECONDS CENTER OVERLAY) ================= */}
+        {phase === 'REVEAL' && roundTopWinners && (
+          <RoundTopWinnersCard
+            data={roundTopWinners}
+            currentPlayerId={playerId}
+            coinIconUrl={activeCoinIconSrc}
+            onDismiss={dismissTopWinnersCard}
+          />
+        )}
+
         {/* ================= PLAYER WIN CELEBRATION CARD ================= */}
-        {phase === 'REVEAL' && winBanner && (
+        {phase === 'REVEAL' && !roundTopWinners && winBanner && (
           <WinResultCard
             data={winBanner}
             playerName={config.playerName}
@@ -1385,52 +1574,11 @@ export default function App() {
           onChangeDuration={(sec) => {
             handleConfigUpdate((prev) => ({ ...prev, roundDuration: sec }));
           }}
-          onOpenDashboard={() => {
-            if (APP_MODE !== 'game') setShowDashboard(true);
-          }}
           onReconnect={handleReconnect}
           onResetSession={handleResetSession}
           onClose={() => setShowMenu(false)}
         />
       </div>
-
-      {/* ================= ADMIN CONTROL DASHBOARD ================= */}
-      {APP_MODE !== 'game' && showDashboard && (
-        <div className="fixed inset-0 z-50 lg:static lg:z-auto flex justify-end bg-black/60 lg:bg-transparent">
-          <AdminDashboard
-            open={showDashboard}
-            config={config}
-            balance={balance}
-            roundNumber={roundNumber}
-            phase={phase}
-            timeLeft={timeLeft}
-            userBets={userBets}
-            pots={pots}
-            stats={stats}
-            history={history}
-            apiBase={apiBase}
-            serverConnected={serverConnected}
-            adminToken={adminToken}
-            onAdminTokenChange={setAdminToken}
-            onApiBaseChange={setApiBase}
-            onChangeConfig={handleConfigUpdate}
-            onSyncServerState={syncFromServerPayload}
-            onSetBalance={setBalance}
-            onRevealNow={handleRevealNow}
-            onResetStats={() =>
-              setStats({
-                roundsPlayed: 0,
-                totalWagered: 0,
-                totalPayouts: 0,
-                seatWins: { A: 0, B: 0, C: 0 },
-              })
-            }
-            onResetDefaults={handleResetDefaults}
-            onOpenStandaloneAdmin={navigateToStandaloneAdmin}
-            onClose={() => setShowDashboard(false)}
-          />
-        </div>
-      )}
     </main>
   );
 }

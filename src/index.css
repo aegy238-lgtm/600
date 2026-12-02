@@ -103,6 +103,19 @@
   animation: winCardPop 0.34s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+@keyframes topWinnersBar {
+  0% {
+    transform: scaleX(1);
+  }
+  100% {
+    transform: scaleX(0);
+  }
+}
+
+.animate-top-winners-bar {
+  animation: topWinnersBar 2s linear forwards;
+}
+
 /* Subtle timer pulse in final 5 seconds */
 @keyframes timerUrgent {
   0%, 100% {

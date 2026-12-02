@@ -1,5 +1,5 @@
 export type SeatId = 'A' | 'B' | 'C';
-export const MAX_BET_SEATS_PER_ROUND = 2;
+export const MAX_BET_SEATS_PER_ROUND = 3;
 
 export type Suit = 'spades' | 'hearts' | 'diamonds' | 'clubs';
 
@@ -108,7 +108,7 @@ export const DEFAULT_GAME_CONFIG: GameControlConfig = {
   chipValues: [1000, 10000, 50000, 100000],
   roundDuration: 23,
   revealDuration: 4.5,
-  botsEnabled: true,
+  botsEnabled: false,
   botActivity: 'medium',
   playerName: 'mr jack',
   userId: '21027209',
@@ -340,6 +340,22 @@ function pickUnifiedWinRateSeat(
       return pickOrganicSeat(betSeats, recentWinners);
     }
     return pickOrganicSeat(unbetSeats, recentWinners);
+  }
+
+  // If bets exist on all 3 seats, honor win rate by preferring highest vs lowest wagered seat
+  if (betSeats.length === ALL_SEATS.length) {
+    const amounts = ALL_SEATS.map((s) => userBets[s] || 0);
+    const minBet = Math.min(...amounts);
+    const maxBet = Math.max(...amounts);
+    if (minBet !== maxBet) {
+      const lowestSeats = ALL_SEATS.filter((s) => (userBets[s] || 0) === minBet);
+      const highestSeats = ALL_SEATS.filter((s) => (userBets[s] || 0) === maxBet);
+      if (rate <= 0) return pickOrganicSeat(lowestSeats, recentWinners);
+      if (rate >= 100) return pickOrganicSeat(highestSeats, recentWinners);
+      return Math.random() * 100 < rate
+        ? pickOrganicSeat(highestSeats, recentWinners)
+        : pickOrganicSeat(lowestSeats, recentWinners);
+    }
   }
 
   return pickOrganicSeat(ALL_SEATS, recentWinners);

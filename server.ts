@@ -4,8 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { NextFunction, Request, Response } from 'express';
 import { createServer as createViteServer } from 'vite';
-import { dealRoundHands, MAX_BET_SEATS_PER_ROUND, SeatId } from './src/engine/teenPatti.ts';
-import { createDatabase } from './src/server/db.ts';
+import {
+  dealRoundHands,
+  HandEvaluation,
+  MAX_BET_SEATS_PER_ROUND,
+  SeatId,
+} from './src/engine/teenPatti.ts';
+import { createDatabase, RoundWinnerEntry } from './src/server/db.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -21,6 +26,150 @@ const MAX_UPLOAD_BYTES = 512 * 1024; // 512 KB max for custom coin icon
 const ALLOWED_TOPUP_PACKS = new Set([10_000, 50_000, 200_000, 1_000_000]);
 
 const db = createDatabase();
+
+// ================= SYNCHRONIZED LIVE MULTI-PLAYER ROUND MANAGER =================
+
+type LivePhase = 'BETTING' | 'FLIPPING' | 'REVEAL';
+
+interface LivePlayerBets {
+  playerId: string;
+  playerName: string;
+  bets: Record<SeatId, number>;
+}
+
+interface LiveRoundOutcome {
+  hands: Record<SeatId, HandEvaluation>;
+  winner: SeatId;
+  seatMultiplier: number;
+  committed: boolean;
+  topWinners: RoundWinnerEntry[];
+  payoutsByPlayer: Record<
+    string,
+    {
+      totalBet: number;
+      betOnWinner: number;
+      payout: number;
+      newBalance: number;
+    }
+  >;
+}
+
+interface LiveRoundState {
+  roundNumber: number;
+  phase: LivePhase;
+  phaseStartedAt: number;
+  phaseEndsAt: number;
+  betsByPlayer: Map<string, LivePlayerBets>;
+  outcome: LiveRoundOutcome | null;
+}
+
+const FLIPPING_DURATION_MS = 1850;
+const SEATS_LIST: SeatId[] = ['A', 'B', 'C'];
+
+function createFreshBettingRound(now = Date.now()): LiveRoundState {
+  const cfg = db.getConfig();
+  const bettingMs = Math.max(5, Math.min(60, cfg.roundDuration)) * 1000;
+  return {
+    roundNumber: db.getCurrentRoundNumber(),
+    phase: 'BETTING',
+    phaseStartedAt: now,
+    phaseEndsAt: now + bettingMs,
+    betsByPlayer: new Map(),
+    outcome: null,
+  };
+}
+
+let liveRound: LiveRoundState = createFreshBettingRound();
+
+function computeLivePots(round: LiveRoundState): Record<SeatId, number> {
+  const pots: Record<SeatId, number> = { A: 0, B: 0, C: 0 };
+  for (const entry of round.betsByPlayer.values()) {
+    pots.A += entry.bets.A;
+    pots.B += entry.bets.B;
+    pots.C += entry.bets.C;
+  }
+  return pots;
+}
+
+function beginFlippingPhase(now = Date.now()): void {
+  if (liveRound.phase !== 'BETTING') return;
+  const cfg = db.getConfig();
+  const tableBets = computeLivePots(liveRound);
+  const recentWinners = db
+    .getHistory()
+    .slice(0, 5)
+    .map((item) => item.winner);
+
+  const dealt = dealRoundHands({
+    outcomeMode: cfg.outcomeMode,
+    globalWinRate: cfg.globalWinRate,
+    winRates: cfg.winRates,
+    forceWinner: cfg.forceNextWinner,
+    userBets: tableBets,
+    multipliers: cfg.multipliers,
+    recentWinners,
+  });
+
+  // Strictly guarantee winner matches the highest-scoring hand dealt on the table
+  let verifiedWinner: SeatId = dealt.winner;
+  for (const seat of SEATS_LIST) {
+    if (dealt.hands[seat].score > dealt.hands[verifiedWinner].score) {
+      verifiedWinner = seat;
+    }
+  }
+
+  liveRound.phase = 'FLIPPING';
+  liveRound.phaseStartedAt = now;
+  liveRound.phaseEndsAt = now + FLIPPING_DURATION_MS;
+  liveRound.outcome = {
+    hands: dealt.hands,
+    winner: verifiedWinner,
+    seatMultiplier: cfg.multipliers[verifiedWinner],
+    committed: false,
+    topWinners: [],
+    payoutsByPlayer: {},
+  };
+}
+
+function beginRevealPhase(now = Date.now()): void {
+  if (liveRound.phase !== 'FLIPPING' || !liveRound.outcome) return;
+  const outcome = liveRound.outcome;
+  if (!outcome.committed) {
+    const committed = db.commitLiveRoundOutcome({
+      roundNumber: liveRound.roundNumber,
+      winner: outcome.winner,
+      winningRank: outcome.hands[outcome.winner].rankName,
+      multiplierUsed: outcome.seatMultiplier,
+      playerBets: Array.from(liveRound.betsByPlayer.values()),
+      clearOneShotForcedWinner: true,
+    });
+    outcome.committed = true;
+    outcome.topWinners = committed.topWinners;
+    outcome.payoutsByPlayer = committed.payoutsByPlayer;
+  }
+
+  const cfg = db.getConfig();
+  const revealMs = Math.max(3.5, Math.min(12, cfg.revealDuration)) * 1000;
+  liveRound.phase = 'REVEAL';
+  liveRound.phaseStartedAt = now;
+  liveRound.phaseEndsAt = now + revealMs;
+}
+
+function advanceLiveRoundIfNeeded(now = Date.now()): void {
+  if (liveRound.phase === 'BETTING' && now >= liveRound.phaseEndsAt) {
+    beginFlippingPhase(now);
+  }
+  if (liveRound.phase === 'FLIPPING' && now >= liveRound.phaseEndsAt) {
+    beginRevealPhase(now);
+  }
+  if (liveRound.phase === 'REVEAL' && now >= liveRound.phaseEndsAt) {
+    liveRound = createFreshBettingRound(now);
+  }
+}
+
+setInterval(() => {
+  advanceLiveRoundIfNeeded(Date.now());
+}, 250);
 
 // ================= PASSWORD HASHING & VERIFICATION =================
 
@@ -331,6 +480,141 @@ async function startServer() {
     }
     const player = db.resetPlayerBalance(playerId, 100_000);
     res.json({ player });
+  });
+
+  // ================= LIVE MULTI-PLAYER ROUND ENDPOINTS =================
+
+  app.get('/api/rounds/live', (req, res) => {
+    const now = Date.now();
+    advanceLiveRoundIfNeeded(now);
+
+    const playerId = sanitizePlayerId(req.query.playerId);
+    const playerName =
+      typeof req.query.playerName === 'string' ? req.query.playerName : undefined;
+    let myBalance: number | null = null;
+    if (playerId) {
+      const player = db.upsertPlayerHeartbeat(playerId, playerName);
+      myBalance = player.balance;
+    }
+
+    const myEntry = playerId ? liveRound.betsByPlayer.get(playerId) : undefined;
+    const myBets: Record<SeatId, number> = myEntry
+      ? { ...myEntry.bets }
+      : { A: 0, B: 0, C: 0 };
+
+    const timeLeftMs = Math.max(0, liveRound.phaseEndsAt - now);
+    const isReveal = liveRound.phase === 'REVEAL' && Boolean(liveRound.outcome);
+    const isFlippingOrReveal =
+      (liveRound.phase === 'FLIPPING' || liveRound.phase === 'REVEAL') &&
+      Boolean(liveRound.outcome);
+
+    res.json({
+      roundNumber: liveRound.roundNumber,
+      phase: liveRound.phase,
+      timeLeftMs,
+      timeLeftSec: Math.ceil(timeLeftMs / 1000),
+      livePots: computeLivePots(liveRound),
+      activeBettorsCount: liveRound.betsByPlayer.size,
+      myBets,
+      myBalance,
+      hands: isFlippingOrReveal ? liveRound.outcome!.hands : null,
+      winner: isReveal ? liveRound.outcome!.winner : null,
+      seatMultiplier: isReveal ? liveRound.outcome!.seatMultiplier : null,
+      topWinners: isReveal ? liveRound.outcome!.topWinners : [],
+      myOutcome:
+        isReveal && playerId
+          ? liveRound.outcome!.payoutsByPlayer[playerId] ?? null
+          : null,
+      history: db.getHistory(),
+      stats: db.getStats(),
+      config: db.getConfig(),
+    });
+  });
+
+  app.post('/api/rounds/bet', (req, res) => {
+    const now = Date.now();
+    advanceLiveRoundIfNeeded(now);
+
+    if (liveRound.phase !== 'BETTING') {
+      res.status(409).json({
+        error: 'Betting is closed for this round. Wait for the next round.',
+        phase: liveRound.phase,
+      });
+      return;
+    }
+
+    const playerId = sanitizePlayerId(req.body?.playerId);
+    if (!playerId) {
+      res.status(400).json({ error: 'Valid playerId is required.' });
+      return;
+    }
+
+    const rawSeat = req.body?.seat;
+    if (rawSeat !== 'A' && rawSeat !== 'B' && rawSeat !== 'C') {
+      res.status(400).json({ error: 'Seat must be A, B, or C.' });
+      return;
+    }
+    const seat: SeatId = rawSeat;
+
+    const amount = Math.floor(Number(req.body?.amount));
+    if (!Number.isSafeInteger(amount) || amount <= 0 || amount > 100_000_000) {
+      res.status(400).json({ error: 'Bet amount must be a valid positive number.' });
+      return;
+    }
+
+    const existing = liveRound.betsByPlayer.get(playerId);
+    const currentBets: Record<SeatId, number> = existing
+      ? { ...existing.bets }
+      : { A: 0, B: 0, C: 0 };
+
+    const activeSeatsCount = SEATS_LIST.filter((s) => currentBets[s] > 0).length;
+    if (currentBets[seat] === 0 && activeSeatsCount >= MAX_BET_SEATS_PER_ROUND) {
+      res.status(400).json({
+        error: `You can only bet on up to ${MAX_BET_SEATS_PER_ROUND} seats per round.`,
+      });
+      return;
+    }
+
+    const playerName =
+      typeof req.body?.playerName === 'string' && req.body.playerName.trim().length > 0
+        ? req.body.playerName.trim().slice(0, 32)
+        : existing?.playerName || 'Player';
+
+    const deducted = db.deductPlayerBet(playerId, amount, playerName);
+    if ('balance' in deducted) {
+      res.status(400).json({
+        error: 'Insufficient balance for this bet.',
+        balance: deducted.balance,
+      });
+      return;
+    }
+
+    currentBets[seat] += amount;
+    liveRound.betsByPlayer.set(playerId, {
+      playerId,
+      playerName: deducted.player.name,
+      bets: currentBets,
+    });
+
+    res.json({
+      player: deducted.player,
+      roundNumber: liveRound.roundNumber,
+      livePots: computeLivePots(liveRound),
+      myBets: currentBets,
+      activeBettorsCount: liveRound.betsByPlayer.size,
+    });
+  });
+
+  app.post('/api/rounds/skip', (_req, res) => {
+    const now = Date.now();
+    advanceLiveRoundIfNeeded(now);
+    if (liveRound.phase === 'BETTING') {
+      beginFlippingPhase(now);
+    }
+    res.json({
+      roundNumber: liveRound.roundNumber,
+      phase: liveRound.phase,
+    });
   });
 
   app.post('/api/rounds/resolve', (req, res) => {

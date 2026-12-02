@@ -1,5 +1,5 @@
 import React from 'react';
-import { Volume2, VolumeX, RotateCcw, RefreshCw, Sliders, X } from 'lucide-react';
+import { Volume2, VolumeX, RotateCcw, RefreshCw, X } from 'lucide-react';
 
 interface MenuModalProps {
   open: boolean;
@@ -7,7 +7,6 @@ interface MenuModalProps {
   roundDuration: number;
   onToggleSound: () => void;
   onChangeDuration: (sec: number) => void;
-  onOpenDashboard: () => void;
   onReconnect: () => void;
   onResetSession: () => void;
   onClose: () => void;
@@ -19,7 +18,6 @@ export const MenuModal: React.FC<MenuModalProps> = ({
   roundDuration,
   onToggleSound,
   onChangeDuration,
-  onOpenDashboard,
   onReconnect,
   onResetSession,
   onClose,
@@ -53,19 +51,6 @@ export const MenuModal: React.FC<MenuModalProps> = ({
         </div>
 
         <div className="p-4 space-y-2.5 text-[#4e3008]">
-          {/* Open Control Dashboard */}
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onOpenDashboard();
-            }}
-            className="w-full flex items-center justify-center gap-2 py-2.5 rounded-lg bg-[#0f172a] hover:bg-[#1e293b] text-amber-300 text-[13px] font-bold cursor-pointer transition-colors"
-          >
-            <Sliders className="w-4 h-4" />
-            Admin Dashboard
-          </button>
-
           {/* Sound FX Toggle */}
           <button
             type="button"

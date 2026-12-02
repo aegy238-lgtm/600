@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
-  Bot,
   Check,
   Coins,
   Copy,
@@ -30,7 +29,6 @@ import {
   Zap,
 } from 'lucide-react';
 import {
-  BotActivityLevel,
   DEFAULT_COIN_ICON,
   formatCoins,
   GameControlConfig,
@@ -702,7 +700,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       chipValues: [1000, 10000, 50000, 100000],
       roundDuration: 23,
       revealDuration: 4.5,
-      botsEnabled: true,
+      botsEnabled: false,
       botActivity: 'medium',
       playerName: 'mr jack',
       userId: '21027209',
@@ -1564,69 +1562,6 @@ DATABASE_FILE=teen-patti-db.json`;
                       className="w-full accent-cyan-400 cursor-pointer"
                     />
                   </div>
-                </div>
-
-                {/* Live Table Bots */}
-                <div className="rounded-xl bg-[#161b22] border border-[#2d3748] p-3 space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <div className="text-[12.5px] font-bold text-white flex items-center gap-1.5">
-                        <Bot className="w-4 h-4 text-purple-400" />
-                        {t.botsTitle}
-                      </div>
-                      <div className="text-[10.5px] text-[#94a3b8]">{t.botsDesc}</div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={draftConfig.botsEnabled}
-                      onClick={() =>
-                        updateConfig((prev) => ({
-                          ...prev,
-                          botsEnabled: !prev.botsEnabled,
-                        }))
-                      }
-                      className={`w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
-                        draftConfig.botsEnabled ? 'bg-emerald-500' : 'bg-[#30363d]'
-                      }`}
-                    >
-                      <span
-                        className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
-                          draftConfig.botsEnabled
-                            ? isRtl
-                              ? '-translate-x-5'
-                              : 'translate-x-5'
-                            : 'translate-x-0'
-                        }`}
-                      />
-                    </button>
-                  </div>
-                  {draftConfig.botsEnabled && (
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {(
-                        [
-                          { id: 'low', label: t.botLow },
-                          { id: 'medium', label: t.botMedium },
-                          { id: 'high', label: t.botHigh },
-                        ] as { id: BotActivityLevel; label: string }[]
-                      ).map((lvl) => (
-                        <button
-                          key={lvl.id}
-                          type="button"
-                          onClick={() =>
-                            updateConfig((prev) => ({ ...prev, botActivity: lvl.id }))
-                          }
-                          className={`py-1.5 rounded-md text-[11.5px] font-bold cursor-pointer border ${
-                            draftConfig.botActivity === lvl.id
-                              ? 'bg-purple-600 text-white border-purple-400'
-                              : 'bg-[#0d1117] text-[#94a3b8] border-[#262c36]'
-                          }`}
-                        >
-                          {lvl.label}
-                        </button>
-                      ))}
-                    </div>
-                  )}
                 </div>
 
                 {/* Player Profile & Balance */}

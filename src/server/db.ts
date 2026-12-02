@@ -35,6 +35,14 @@ export interface LeaderboardEntry {
   isOnline: boolean;
 }
 
+export interface RoundWinnerEntry {
+  rank: number;
+  playerId: string;
+  playerName: string;
+  betAmount: number;
+  winAmount: number;
+}
+
 export interface GlobalStats {
   roundsPlayed: number;
   totalWagered: number;
@@ -103,6 +111,39 @@ export interface ITeenPattiDatabase {
   ): PlayerRecord | null;
   topUpPlayer(playerId: string, amount: number): PlayerRecord;
   resetPlayerBalance(playerId: string, defaultBalance: number): PlayerRecord;
+  deductPlayerBet(
+    playerId: string,
+    amount: number,
+    playerName?: string
+  ): { ok: true; player: PlayerRecord } | { ok: false; balance: number };
+
+  commitLiveRoundOutcome(params: {
+    roundNumber: number;
+    winner: SeatId;
+    winningRank: RoundHistoryItem['winningRank'];
+    multiplierUsed: number;
+    playerBets: Array<{
+      playerId: string;
+      playerName: string;
+      bets: Record<SeatId, number>;
+    }>;
+    clearOneShotForcedWinner: boolean;
+  }): {
+    payoutsByPlayer: Record<
+      string,
+      {
+        totalBet: number;
+        betOnWinner: number;
+        payout: number;
+        newBalance: number;
+      }
+    >;
+    topWinners: RoundWinnerEntry[];
+    history: RoundHistoryItem[];
+    nextRoundNumber: number;
+    stats: GlobalStats;
+    config: GameControlConfig;
+  };
 
   recordRoundResolution(params: {
     playerId: string;
@@ -240,9 +281,8 @@ function sanitizeConfigPatch(
     next.revealDuration = Math.round(clampNumber(patch.revealDuration, 2, 12, current.revealDuration) * 2) / 2;
   }
 
-  if (typeof patch.botsEnabled === 'boolean') {
-    next.botsEnabled = patch.botsEnabled;
-  }
+  // Bots are permanently disabled: only real players appear in table pots
+  next.botsEnabled = false;
 
   if (patch.botActivity === 'low' || patch.botActivity === 'medium' || patch.botActivity === 'high') {
     next.botActivity = patch.botActivity;
@@ -591,6 +631,150 @@ export class JsonFileTeenPattiDatabase implements ITeenPattiDatabase {
     ref.lastSeenAt = Date.now();
     this.persist();
     return { ...ref };
+  }
+
+  deductPlayerBet(
+    playerId: string,
+    amount: number,
+    playerName?: string
+  ): { ok: true; player: PlayerRecord } | { ok: false; balance: number } {
+    const player = this.upsertPlayerHeartbeat(playerId, playerName);
+    const ref = this.state.players[player.id];
+    const wager = Math.max(0, Math.floor(amount));
+    if (wager <= 0 || !Number.isSafeInteger(wager) || wager > ref.balance) {
+      return { ok: false, balance: ref.balance };
+    }
+    ref.balance -= wager;
+    ref.lastSeenAt = Date.now();
+    this.persist();
+    return { ok: true, player: { ...ref } };
+  }
+
+  commitLiveRoundOutcome(params: {
+    roundNumber: number;
+    winner: SeatId;
+    winningRank: RoundHistoryItem['winningRank'];
+    multiplierUsed: number;
+    playerBets: Array<{
+      playerId: string;
+      playerName: string;
+      bets: Record<SeatId, number>;
+    }>;
+    clearOneShotForcedWinner: boolean;
+  }) {
+    const now = Date.now();
+    const payoutsByPlayer: Record<
+      string,
+      {
+        totalBet: number;
+        betOnWinner: number;
+        payout: number;
+        newBalance: number;
+      }
+    > = {};
+    const winnersList: Array<{
+      playerId: string;
+      playerName: string;
+      betAmount: number;
+      winAmount: number;
+    }> = [];
+
+    let tableTotalBet = 0;
+    let tableTotalPayout = 0;
+
+    for (const entry of params.playerBets) {
+      const totalBet = Math.max(
+        0,
+        Math.floor((entry.bets.A || 0) + (entry.bets.B || 0) + (entry.bets.C || 0))
+      );
+      if (totalBet <= 0) continue;
+
+      const player = this.upsertPlayerHeartbeat(entry.playerId, entry.playerName);
+      const ref = this.state.players[player.id];
+      const betOnWinner = Math.max(0, Math.floor(entry.bets[params.winner] || 0));
+      const payout =
+        betOnWinner > 0 ? Math.round(betOnWinner * params.multiplierUsed) : 0;
+
+      // Stake was already deducted when bet was placed; credit payout on win
+      if (payout > 0) {
+        ref.balance = Math.min(999_999_999, ref.balance + payout);
+        ref.winsCount += 1;
+        winnersList.push({
+          playerId: ref.id,
+          playerName: ref.name,
+          betAmount: totalBet,
+          winAmount: payout,
+        });
+      } else {
+        ref.lossesCount += 1;
+      }
+
+      ref.totalRounds += 1;
+      ref.totalWagered += totalBet;
+      ref.totalPayouts += payout;
+      ref.lastSeenAt = now;
+
+      tableTotalBet += totalBet;
+      tableTotalPayout += payout;
+
+      payoutsByPlayer[ref.id] = {
+        totalBet,
+        betOnWinner,
+        payout,
+        newBalance: ref.balance,
+      };
+    }
+
+    const topWinners: RoundWinnerEntry[] = winnersList
+      .sort((a, b) => b.winAmount - a.winAmount || b.betAmount - a.betAmount)
+      .slice(0, 3)
+      .map((w, idx) => ({
+        rank: idx + 1,
+        playerId: w.playerId,
+        playerName: w.playerName,
+        betAmount: w.betAmount,
+        winAmount: w.winAmount,
+      }));
+
+    const finishedRound = params.roundNumber;
+    const item: RoundHistoryItem = {
+      round: finishedRound,
+      winner: params.winner,
+      winningRank: params.winningRank,
+      userBetTotal: tableTotalBet,
+      userPayout: tableTotalPayout,
+      multiplierUsed: params.multiplierUsed,
+    };
+
+    this.state.history = [item, ...this.state.history.slice(0, 49)];
+    this.state.currentRoundNumber = Math.max(
+      this.state.currentRoundNumber + 1,
+      finishedRound + 1
+    );
+    this.state.stats.roundsPlayed += 1;
+    this.state.stats.totalWagered += tableTotalBet;
+    this.state.stats.totalPayouts += tableTotalPayout;
+    this.state.stats.seatWins[params.winner] =
+      (this.state.stats.seatWins[params.winner] || 0) + 1;
+
+    if (
+      params.clearOneShotForcedWinner &&
+      this.state.config.forceNextWinner &&
+      !this.state.config.lockForcedWinner
+    ) {
+      this.state.config.forceNextWinner = null;
+    }
+
+    this.persist();
+
+    return {
+      payoutsByPlayer,
+      topWinners,
+      history: this.getHistory(),
+      nextRoundNumber: this.state.currentRoundNumber,
+      stats: this.getStats(),
+      config: this.getConfig(),
+    };
   }
 
   recordRoundResolution(params: {

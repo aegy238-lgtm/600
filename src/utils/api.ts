@@ -38,6 +38,46 @@ export interface LeaderboardResponse {
   updatedAt: number;
 }
 
+export interface RoundWinnerEntry {
+  rank: number;
+  playerId: string;
+  playerName: string;
+  betAmount: number;
+  winAmount: number;
+}
+
+export interface LiveRoundSnapshot {
+  roundNumber: number;
+  phase: 'BETTING' | 'FLIPPING' | 'REVEAL';
+  timeLeftMs: number;
+  timeLeftSec: number;
+  livePots: Record<SeatId, number>;
+  activeBettorsCount: number;
+  myBets: Record<SeatId, number>;
+  myBalance: number | null;
+  hands: Record<SeatId, HandEvaluation> | null;
+  winner: SeatId | null;
+  seatMultiplier: number | null;
+  topWinners: RoundWinnerEntry[];
+  myOutcome: {
+    totalBet: number;
+    betOnWinner: number;
+    payout: number;
+    newBalance: number;
+  } | null;
+  history: RoundHistoryItem[];
+  stats: ServerStats;
+  config: GameControlConfig;
+}
+
+export interface PlaceLiveBetResponse {
+  player: ServerPlayerRecord;
+  roundNumber: number;
+  livePots: Record<SeatId, number>;
+  myBets: Record<SeatId, number>;
+  activeBettorsCount: number;
+}
+
 export interface ServerStats {
   roundsPlayed: number;
   totalWagered: number;
@@ -229,6 +269,43 @@ export function resolveServerRound(
     method: 'POST',
     body: payload,
   });
+}
+
+export function fetchLiveRound(
+  apiBase: string,
+  playerId: string,
+  playerName?: string
+): Promise<LiveRoundSnapshot> {
+  const qs = new URLSearchParams({ playerId });
+  if (playerName && playerName.trim().length > 0) {
+    qs.set('playerName', playerName.trim());
+  }
+  return apiFetch<LiveRoundSnapshot>(apiBase, `/api/rounds/live?${qs.toString()}`);
+}
+
+export function placeLiveBet(
+  apiBase: string,
+  payload: {
+    playerId: string;
+    playerName: string;
+    seat: SeatId;
+    amount: number;
+  }
+): Promise<PlaceLiveBetResponse> {
+  return apiFetch<PlaceLiveBetResponse>(apiBase, '/api/rounds/bet', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function skipLiveRound(
+  apiBase: string
+): Promise<{ roundNumber: number; phase: 'BETTING' | 'FLIPPING' | 'REVEAL' }> {
+  return apiFetch<{ roundNumber: number; phase: 'BETTING' | 'FLIPPING' | 'REVEAL' }>(
+    apiBase,
+    '/api/rounds/skip',
+    { method: 'POST' }
+  );
 }
 
 // ================= ADMIN AUTH ENDPOINTS =================
